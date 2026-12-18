@@ -1,8 +1,8 @@
 {
   "name": "obsidian-pictether",
-  "version": "0.2.0",
+  "version": "1.0.0",
   "private": true,
-  "description": "Local-first external attachments for Obsidian Desktop",
+  "description": "Local-first vault-relative attachments for Obsidian Desktop",
   "scripts": {
     "build": "node esbuild.config.mjs",
     "dev": "node esbuild.config.mjs --watch",

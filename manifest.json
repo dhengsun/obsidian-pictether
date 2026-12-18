@@ -1,9 +1,9 @@
 {
   "id": "pictether",
   "name": "Pictether",
-  "version": "0.2.0",
+  "version": "1.0.0",
   "minAppVersion": "1.11.4",
-  "description": "Local-first external attachments with optional S3-compatible backup and recovery.",
+  "description": "Local-first vault-relative attachment manager with optional private S3-compatible backup.",
   "author": "dhengsun",
   "authorUrl": "https://github.com/dhengsun",
   "isDesktopOnly": true

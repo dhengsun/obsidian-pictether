@@ -14,7 +14,7 @@ import {
   type ButtonComponent,
   requireApiVersion,
 } from 'obsidian';
-import path from 'node:path';
+import { validateAssetsDir } from '../core/references';
 import type { LocalResetPlan } from '../core/reset';
 import type { JobStore } from '../core/job-store';
 import {
@@ -43,6 +43,8 @@ export interface CloudSettingsActions {
   update(change: (settings: Settings) => void): Promise<void>;
   removeCredential(id: string): Promise<void>;
   restore(): Promise<void>;
+  cleanup?(): Promise<void>;
+  storageRoot?(): string;
   reviewReset(): Promise<LocalResetPlan>;
   reset(review: LocalResetPlan): Promise<void>;
 }
@@ -110,7 +112,7 @@ export class PictetherSettings extends PluginSettingTab {
         new Setting(this.contentEl).setName(t('重置 Pictether')).setHeading();
         this.contentEl.createEl('p', {
           text: t(
-            '删除当前附件根目录下所有命名空间的受管理附件，并清空配置、记录、统计与插件密钥。笔记和云端保留。',
+            '删除当前附件目录内全部受管理附件，并清空配置、记录、统计与插件密钥。保留笔记和云端附件。',
           ),
         });
         const summary = this.contentEl.createEl('p', {
@@ -255,14 +257,38 @@ export class PictetherSettings extends PluginSettingTab {
     return [
       group(t('通用设置'), [
         row(
-          t('附件根目录'),
+          t('附件目录'),
           (setting) => {
             this.releaseView();
             generation = this.generation;
             this.containerEl.addClass('pictether-settings');
-            return this.mountRootEditor(setting, disabled, commit, current);
+            return this.mountDirEditor(setting, disabled, commit, current);
           },
-          t('附件统一保存在此目录。'),
+          t('仓库内保存附件的相对路径。'),
+        ),
+        row(
+          t('在文件列表中隐藏附件目录'),
+          (setting) => {
+            setting.addToggle((toggle) =>
+              toggle
+                .setValue(settings.hideAssetsDir)
+                .setDisabled(disabled)
+                .onChange((value) => {
+                  toggle.setDisabled(true);
+                  void run(() =>
+                    commit((next) => {
+                      next.hideAssetsDir = value;
+                    }),
+                  ).finally(() => {
+                    if (current())
+                      toggle
+                        .setValue(this.state.snapshot().settings.hideAssetsDir)
+                        .setDisabled(disabled);
+                  });
+                }),
+            );
+          },
+          t('仅隐藏左侧文件树显示，不影响原生渲染与移动笔记时自动更新链接。'),
         ),
         row(t('仓库名'), (setting) => {
           const name = this.app.vault.getName();
@@ -490,6 +516,23 @@ export class PictetherSettings extends PluginSettingTab {
           t('从 OSS 补齐笔记引用的缺失文件。'),
         ),
         row(
+          t('清理未引用的附件'),
+          (setting) => {
+            setting.setClass('pictether-button-setting').addButton((button) =>
+              button
+                .setButtonText(t('清理'))
+                .setDisabled(disabled || !this.actions?.cleanup)
+                .onClick(() => {
+                  button.setDisabled(true);
+                  void run(() => this.actions?.cleanup?.() ?? Promise.resolve()).finally(() => {
+                    if (current()) button.setDisabled(disabled || !this.actions?.cleanup);
+                  });
+                }),
+            );
+          },
+          t('扫描本地附件目录中未引用的文件，确认后移入回收站。'),
+        ),
+        row(
           settings.resetPending ? t('重置未完成') : t('重置插件'),
           (setting) => {
             setting.setClass('pictether-button-setting').addButton((button) =>
@@ -503,7 +546,9 @@ export class PictetherSettings extends PluginSettingTab {
                 }),
             );
           },
-          t('删除当前根目录内全部受管理附件，清空配置、记录、统计和插件密钥。保留笔记与云端。'),
+          t(
+            '删除当前附件目录内全部受管理附件，清空配置、记录、统计和插件密钥。保留笔记和云端附件。',
+          ),
         ),
       ]),
       group(
@@ -535,7 +580,7 @@ export class PictetherSettings extends PluginSettingTab {
     }
   }
 
-  private mountRootEditor(
+  private mountDirEditor(
     setting: Setting,
     disabled: boolean,
     commit: (change: (settings: Settings) => void) => Promise<void>,
@@ -548,10 +593,10 @@ export class PictetherSettings extends PluginSettingTab {
     setting.controlEl.addClass('pictether-path-control');
     const display = () => {
       setting.controlEl.empty();
-      const value = this.state.snapshot().settings.assetsRoot;
+      const value = this.state.snapshot().settings.assetsDir;
       const button = setting.controlEl.createEl('button', {
         cls: 'pictether-path-display',
-        attr: { type: 'button', title: value, 'aria-label': t('编辑附件根目录') },
+        attr: { type: 'button', title: value, 'aria-label': t('编辑附件目录') },
       });
       button.disabled = disabled;
       button.createSpan({ text: value, cls: 'pictether-path-value' });
@@ -562,29 +607,43 @@ export class PictetherSettings extends PluginSettingTab {
     };
     const edit = () => {
       setting.controlEl.empty();
-      let draft = this.state.snapshot().settings.assetsRoot;
+      let draft = this.state.snapshot().settings.assetsDir;
       setting.addText((input) => {
-        input.setValue(draft).onChange((value) => {
-          draft = value;
-        });
-        input.inputEl.setAttribute('aria-label', t('附件根目录'));
+        input.inputEl.setAttribute('aria-label', t('附件目录'));
         const confirm = setting.controlEl.createEl('button', {
           cls: 'clickable-icon pictether-icon-button pictether-path-confirm',
-          attr: { type: 'button', 'aria-label': t('保存附件根目录'), title: t('保存附件根目录') },
+          attr: { type: 'button', 'aria-label': t('保存附件目录'), title: t('保存附件目录') },
         });
         setIcon(confirm, 'check');
         const feedback = setting.controlEl.createSpan({
           cls: 'pictether-path-feedback',
           attr: { role: 'alert' },
         });
+        const validateDraft = (candidate: string): string | undefined => {
+          try {
+            const valid = validateAssetsDir(candidate);
+            input.inputEl.removeClass('pictether-path-input-invalid');
+            input.inputEl.removeAttribute('aria-invalid');
+            confirm.disabled = working;
+            feedback.setText('');
+            return valid;
+          } catch {
+            input.inputEl.addClass('pictether-path-input-invalid');
+            input.inputEl.setAttribute('aria-invalid', 'true');
+            confirm.disabled = true;
+            feedback.setText(t('附件目录必须是仓库内的有效相对路径，且不能包含点号。'));
+            return undefined;
+          }
+        };
+        input.setValue(draft).onChange((value) => {
+          draft = value;
+          if (!working) validateDraft(draft);
+        });
         const save = () => {
           if (working || !active()) return;
-          const value = draft.trim();
-          if (!path.isAbsolute(value)) {
-            feedback.setText(t('附件根目录必须为绝对路径。'));
-            return;
-          }
-          if (value === this.state.snapshot().settings.assetsRoot) {
+          const value = validateDraft(draft);
+          if (!value) return;
+          if (value === this.state.snapshot().settings.assetsDir) {
             display();
             return;
           }
@@ -593,7 +652,7 @@ export class PictetherSettings extends PluginSettingTab {
           confirm.disabled = true;
           feedback.setText('');
           void commit((next) => {
-            next.assetsRoot = value;
+            next.assetsDir = value;
           })
             .then(() => {
               if (active()) display();
@@ -659,7 +718,8 @@ export class PictetherSettings extends PluginSettingTab {
         /* Incomplete configuration has no target. */
       }
       try {
-        const stats = await this.jobs.totals(current.assetsRoot, target);
+        const statsRoot = this.actions?.storageRoot?.() ?? current.assetsDir;
+        const stats = await this.jobs.totals(statsRoot, target);
         if (!alive || generation !== this.generation || request !== refreshId) return;
         const text = t(
           '备份{0}，成功{1}，冲突{2}，失败{3}',

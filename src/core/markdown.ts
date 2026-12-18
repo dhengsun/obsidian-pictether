@@ -1,5 +1,5 @@
 import { parser } from '@lezer/markdown';
-import { AssetReference, supportedReference } from './references';
+import { AssetReference, parseVaultRelativePath } from './references';
 export const assetMarkdownParser = parser.configure({
   defineNodes: ['PictetherMath', 'PictetherMathBlock', 'PictetherFrontmatter'],
   parseInline: [
@@ -56,9 +56,16 @@ export interface MarkdownAsset {
   to: number;
   reference: AssetReference;
 }
-/** Syntax offsets preserve all non-target bytes, including math, code and titles. */
-export function findMarkdownAssets(markdown: string): MarkdownAsset[] {
-  const assets: MarkdownAsset[] = [];
+export interface MarkdownUrl {
+  from: number;
+  to: number;
+  url: string;
+  /** The URL was written as `<...>`; offsets exclude the brackets. */
+  bracketed: boolean;
+}
+/** Every link/image/definition destination; code, math and frontmatter are excluded. */
+export function findMarkdownUrls(markdown: string): MarkdownUrl[] {
+  const urls: MarkdownUrl[] = [];
   assetMarkdownParser.parse(markdown).iterate({
     enter(node) {
       if (
@@ -68,22 +75,75 @@ export function findMarkdownAssets(markdown: string): MarkdownAsset[] {
         return;
       let from = node.from,
         to = node.to;
-      if (markdown[from] === '<' && markdown[to - 1] === '>') {
+      const bracketed = markdown[from] === '<' && markdown[to - 1] === '>';
+      if (bracketed) {
         from++;
         to--;
       }
-      const uri = markdown.slice(from, to);
-      if (uri.startsWith('mdasset://')) {
-        const reference = supportedReference(uri);
-        if (reference) assets.push({ from, to, reference });
+      urls.push({ from, to, url: markdown.slice(from, to), bracketed });
+    },
+  });
+  return urls;
+}
+/** Find standard Markdown relative links/images pointing into `{assetsDir}/{date}/{filename}`. */
+export function findVaultMarkdownAssets(
+  markdown: string,
+  noteVaultPath: string,
+  assetsDir: string,
+  namespace: string,
+): MarkdownAsset[] {
+  const assets: MarkdownAsset[] = [];
+  for (const { from, to, url } of findMarkdownUrls(markdown)) {
+    const reference = parseVaultRelativePath(url, noteVaultPath, assetsDir, namespace);
+    if (reference) assets.push({ from, to, reference });
+  }
+  return assets;
+}
+/** Collect referenced managed keys from both Markdown links and Wikilinks outside code/math/frontmatter. */
+export function findReferencedVaultKeys(
+  markdown: string,
+  noteVaultPath: string,
+  assetsDir: string,
+  namespace: string,
+): Set<string> {
+  const keys = new Set<string>();
+  for (const match of findVaultMarkdownAssets(markdown, noteVaultPath, assetsDir, namespace))
+    keys.add(match.reference.key);
+  const protectedRanges: [number, number][] = [];
+  assetMarkdownParser.parse(markdown).iterate({
+    enter(node) {
+      if (
+        /^(?:FencedCode|CodeBlock|InlineCode|PictetherMath|PictetherMathBlock|PictetherFrontmatter)$/.test(
+          node.name,
+        )
+      ) {
+        protectedRanges.push([node.from, node.to]);
+        return false;
       }
     },
   });
-  return assets;
+  const isProtected = (pos: number) =>
+    protectedRanges.some(([from, to]) => pos >= from && pos < to);
+  const wiki = /!?\[\[([^\]|\n#]+?)(?:[#|][^\]]*)?\]\]/g;
+  for (const match of markdown.matchAll(wiki)) {
+    if (isProtected(match.index)) continue;
+    const target = match[1]?.trim();
+    if (!target) continue;
+    const reference =
+      parseVaultRelativePath(target, noteVaultPath, assetsDir, namespace) ??
+      parseVaultRelativePath(target, '', assetsDir, namespace);
+    if (reference) keys.add(reference.key);
+  }
+  return keys;
 }
 
-/** Remove embed markers for portable video/PDF links, including reference-style embeds. */
-export function mediaEmbedMarkers(markdown: string): number[] {
+/** Remove embed markers for portable video/PDF/MD links, including reference-style embeds. */
+export function vaultMediaEmbedMarkers(
+  markdown: string,
+  noteVaultPath: string,
+  assetsDir: string,
+  namespace: string,
+): number[] {
   const tree = assetMarkdownParser.parse(markdown),
     definitions = new Map<string, string>();
   const normalize = (label: string) => label.trim().replace(/\s+/g, ' ').toLowerCase();
@@ -107,8 +167,8 @@ export function mediaEmbedMarkers(markdown: string): number[] {
       const uri = url
         ? text(url).replace(/^<|>$/g, '')
         : definitions.get(normalize(label ? text(label).slice(1, -1) || alternative : alternative));
-      if (!uri?.startsWith('mdasset://')) return;
-      const reference = supportedReference(uri);
+      if (!uri) return;
+      const reference = parseVaultRelativePath(uri, noteVaultPath, assetsDir, namespace);
       if (!reference) return;
       const extension = reference.filename.split('.').at(-1)!;
       if (['mkv', 'mov', 'mp4', 'ogv', 'webm', 'pdf', 'md'].includes(extension))

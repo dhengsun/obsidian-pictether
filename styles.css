@@ -1,107 +1,3 @@
-.pictether-image {
-  display: inline-block;
-  max-width: 100%;
-  vertical-align: middle;
-}
-.pictether-image img {
-  display: block;
-  max-width: 100%;
-  height: auto;
-}
-.pictether-image > span {
-  color: var(--text-muted);
-  font-size: var(--font-smaller);
-  overflow-wrap: anywhere;
-}
-.pictether-preview {
-  display: block;
-  max-width: 100%;
-  max-height: 80vh;
-  object-fit: contain;
-  margin: auto;
-}
-.pictether-preview-modal {
-  width: min(1100px, 94vw);
-  max-width: 94vw;
-}
-.pictether-preview-modal .modal-content {
-  max-height: 85vh;
-  overflow: auto;
-}
-.pictether-preview-modal .pictether-asset {
-  display: block;
-}
-.pictether-preview-modal .pictether-asset video {
-  width: 100%;
-  max-height: 80vh;
-}
-.pictether-preview-modal .pictether-pdf {
-  width: 100%;
-}
-.pictether-image img[title] {
-  cursor: zoom-in;
-}
-.pictether-image-status {
-  color: var(--text-muted);
-  font-size: var(--font-smaller);
-  overflow-wrap: anywhere;
-}
-.pictether-asset {
-  display: inline-block;
-  max-width: 100%;
-  vertical-align: top;
-}
-.pictether-native-media-proxy {
-  position: absolute;
-  inset: 0;
-  opacity: 0;
-  pointer-events: none;
-}
-.pictether-asset video {
-  display: block;
-  width: min(640px, 65vw);
-  max-width: 100%;
-  height: auto;
-}
-.pictether-pdf {
-  width: min(700px, 65vw);
-  max-width: 100%;
-}
-.pictether-pdf-toolbar {
-  display: flex;
-  align-items: center;
-  gap: 0.75em;
-  margin: 0.4em 0;
-}
-.pictether-pdf-canvas {
-  display: block;
-  max-width: 100%;
-  height: auto;
-}
-.pictether-asset > a {
-  display: block;
-  font-size: var(--font-smaller);
-  margin: 0.3em 0;
-}
-
-/* Text files must have a real line box inside host image widgets. Avoid block
-   link margins overflowing the image widget's cached height on adjacent lines. */
-.pictether-file-host {
-  min-height: 1.5em;
-  line-height: var(--line-height-normal, 1.5);
-}
-.pictether-asset.pictether-file {
-  vertical-align: baseline;
-  line-height: var(--line-height-normal, 1.5);
-}
-.pictether-asset.pictether-file > a {
-  display: inline;
-  margin: 0;
-  font-size: inherit;
-  white-space: normal;
-  overflow-wrap: anywhere;
-}
-
 /* Let Obsidian size and center its own settings pane. These rules only lay
    out our controls inside that content box; never cap the host container. */
 .pictether-settings {
@@ -567,4 +463,11 @@
     width: auto;
     align-self: center;
   }
+}
+.pictether-path-input-invalid {
+  border-color: var(--text-error);
+  box-shadow: 0 0 0 1px var(--text-error);
+}
+.pictether-hidden-folder {
+  display: none;
 }

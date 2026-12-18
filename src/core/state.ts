@@ -1,6 +1,5 @@
 import { t } from './i18n';
 import path from 'node:path';
-import os from 'node:os';
 import { validateRecordKey } from './references';
 import { createHash } from 'node:crypto';
 export interface CredentialProfile {
@@ -11,7 +10,8 @@ export interface CredentialProfile {
   test?: { status: 'ok' | 'error'; fingerprint: string; checkedAt: number };
 }
 export interface Settings {
-  assetsRoot: string;
+  assetsDir: string;
+  hideAssetsDir: boolean;
   namespace: string;
   autoBackup: boolean;
   restoreMissing: boolean;
@@ -43,7 +43,8 @@ export interface State {
   jobs: BackupJob[];
 }
 export const DEFAULT_SETTINGS: Settings = {
-  assetsRoot: path.join(os.homedir(), 'Pictures', 'markdown-assets'),
+  assetsDir: '_assets',
+  hideAssetsDir: true,
   namespace: '',
   autoBackup: false,
   restoreMissing: true,
@@ -143,7 +144,11 @@ export function settingsState(raw: unknown): SettingsState {
   if (!isRecord(raw) || (raw.version !== 1 && raw.version !== 2) || !isRecord(raw.settings))
     throw new Error('Unsupported or damaged Pictether settings.');
   const value = raw;
-  const settings = { ...structuredClone(DEFAULT_SETTINGS), ...raw.settings };
+  const defaults = structuredClone(DEFAULT_SETTINGS) as unknown as Record<string, unknown>;
+  for (const key of Object.keys(defaults)) {
+    if (Object.prototype.hasOwnProperty.call(raw.settings, key)) defaults[key] = raw.settings[key];
+  }
+  const settings: unknown = defaults;
   validateSettings(settings);
   if (
     !Object.prototype.hasOwnProperty.call(value.settings, 'credentials') &&

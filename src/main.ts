@@ -6,15 +6,20 @@ import {
   Modal,
   Notice,
   Plugin,
+  requireApiVersion,
   Setting,
+  TFile,
 } from 'obsidian';
+import * as fs from 'node:fs/promises';
 import path from 'node:path';
-import { AssetStorage, blobSource } from './core/storage';
+import { AssetStorage, blobSource, type CheckedAsset } from './core/storage';
 import {
-  attachmentMarkdown,
   defaultNamespace,
-  parseReference,
-  referenceFromKey,
+  parseKey,
+  relativeAttachmentMarkdown,
+  validateAssetsDir,
+  vaultAssetPath,
+  type AssetReference,
 } from './core/references';
 import { DEFAULT_SETTINGS, settingsState, Settings, StateStore, isRecord } from './core/state';
 import { SqliteJobStore } from './core/job-store';
@@ -25,12 +30,10 @@ import {
   cloudFailureMessage,
   validateR2SecretReferences,
 } from './core/r2';
-import { findMarkdownAssets } from './core/markdown';
-import { exportNote } from './core/export';
-import { AssetResources, registerRendering } from './obsidian/rendering';
-import { mountAsset } from './obsidian/media-renderer';
+import { findReferencedVaultKeys } from './core/markdown';
+import { exportVaultNoteToDirectory, exportVaultNoteToZip } from './core/export';
+import { scanUnusedAttachments, type UnusedAttachment } from './core/cleanup';
 import { ImportAnchors, Insertion, selectImages, supportedFile } from './obsidian/importing';
-import { openSystemAsset } from './obsidian/system-opener';
 import { PictetherSettings } from './obsidian/settings';
 import { CredentialsManager } from './obsidian/credentials';
 import {
@@ -40,6 +43,27 @@ import {
   LocalResetError,
   type LocalResetPlan,
 } from './core/reset';
+
+interface SaveFilePickerHandle {
+  createWritable(): Promise<{
+    write(data: Uint8Array): Promise<void>;
+    close(): Promise<void>;
+    abort(): Promise<void>;
+  }>;
+}
+type SaveFilePicker = (options: {
+  suggestedName?: string;
+  types?: { description?: string; accept: Record<string, string[]> }[];
+}) => Promise<SaveFilePickerHandle>;
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+const VAULT_BINARY_LIMIT = 32 * 1024 * 1024;
 
 export default class PictetherPlugin extends Plugin {
   private state!: StateStore;
@@ -60,6 +84,132 @@ export default class PictetherPlugin extends Plugin {
   private cloudTasks = new Set<Promise<void>>();
   private pluginDirectory = '';
   private vaultDirectory = '';
+  private folderObservers: MutationObserver[] = [];
+  private folderSyncScheduled = false;
+
+  private activeAssetsDir(settings: Settings = this.config): string {
+    try {
+      return validateAssetsDir(settings.assetsDir);
+    } catch {
+      return DEFAULT_SETTINGS.assetsDir;
+    }
+  }
+  private activeStorageRoot(settings: Settings = this.config): string {
+    return path.join(this.vaultDirectory, this.activeAssetsDir(settings));
+  }
+  private resetProtectedPaths(): string[] {
+    const protectedPaths = [this.pluginDirectory];
+    if (this.app.vault.configDir)
+      protectedPaths.push(path.join(this.vaultDirectory, this.app.vault.configDir));
+    return protectedPaths;
+  }
+  private scheduleFolderVisibility(): void {
+    if (this.disposed || this.folderSyncScheduled) return;
+    this.folderSyncScheduled = true;
+    queueMicrotask(() => {
+      this.folderSyncScheduled = false;
+      if (!this.disposed) this.applyFolderVisibility();
+    });
+  }
+  private disconnectFolderObservers(): void {
+    for (const observer of this.folderObservers.splice(0)) observer.disconnect();
+  }
+  private applyFolderVisibility(): void {
+    if (typeof document === 'undefined' || !document.body) return;
+    const hide = Boolean(this.config?.hideAssetsDir);
+    const target = hide ? this.activeAssetsDir() : '';
+    for (const node of document.body.querySelectorAll<HTMLElement>('.pictether-hidden-folder')) {
+      const title = node.querySelector<HTMLElement>(':scope > .nav-folder-title');
+      if (!hide || title?.dataset.path !== target) node.removeClass('pictether-hidden-folder');
+    }
+    if (!hide) return;
+    for (const title of document.body.querySelectorAll<HTMLElement>(
+      '.nav-folder-title[data-path]',
+    )) {
+      if (title.dataset.path === target)
+        title.closest('.nav-folder')?.addClass('pictether-hidden-folder');
+    }
+  }
+  private syncFolderVisibility(): void {
+    if (typeof document === 'undefined' || !document.body) return;
+    this.disconnectFolderObservers();
+    this.applyFolderVisibility();
+    if (!this.config?.hideAssetsDir || typeof MutationObserver !== 'function') return;
+    for (const explorer of document.body.querySelectorAll<HTMLElement>(
+      '.workspace-leaf-content[data-type="file-explorer"]',
+    )) {
+      const observer = new MutationObserver(() => this.scheduleFolderVisibility());
+      observer.observe(explorer, {
+        subtree: true,
+        childList: true,
+        attributes: true,
+        attributeFilter: ['data-path'],
+      });
+      this.folderObservers.push(observer);
+    }
+  }
+  private async ensureVaultFolder(folderPath: string): Promise<void> {
+    const segments = folderPath.split('/').filter(Boolean);
+    let current = '';
+    for (const segment of segments) {
+      current = current ? `${current}/${segment}` : segment;
+      if (this.app.vault.getAbstractFileByPath(current)) continue;
+      try {
+        await this.app.vault.createFolder(current);
+      } catch (error) {
+        if (!/already exists/i.test(error instanceof Error ? error.message : String(error)))
+          throw error;
+      }
+    }
+  }
+  private async publishToVault(
+    assetsDir: string,
+    ref: AssetReference,
+    staged: CheckedAsset,
+  ): Promise<boolean> {
+    if (
+      staged.size > VAULT_BINARY_LIMIT ||
+      typeof this.app.vault.createBinary !== 'function' ||
+      typeof this.app.vault.createFolder !== 'function' ||
+      typeof this.app.vault.getAbstractFileByPath !== 'function'
+    )
+      return false;
+    const vaultPath = vaultAssetPath(assetsDir, ref.key);
+    await this.ensureVaultFolder(path.posix.dirname(vaultPath));
+    const bytes = await fs.readFile(staged.path);
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    try {
+      await this.app.vault.createBinary(vaultPath, copy.buffer);
+      return true;
+    } catch (error) {
+      if (/already exists/i.test(error instanceof Error ? error.message : String(error))) {
+        throw Object.assign(new Error('File already exists.'), { code: 'EEXIST' });
+      }
+      throw error;
+    }
+  }
+  private async waitForVaultFile(vaultPath: string, timeoutMs = 1500): Promise<void> {
+    if (
+      typeof this.app.vault.getAbstractFileByPath !== 'function' ||
+      typeof this.app.vault.on !== 'function' ||
+      this.app.vault.getAbstractFileByPath(vaultPath)
+    )
+      return;
+    await new Promise<void>((resolve) => {
+      const done = () => {
+        window.clearTimeout(timer);
+        this.app.vault.offref(ref);
+        resolve();
+      };
+      const timer = window.setTimeout(done, timeoutMs);
+      const ref = this.app.vault.on('create', (file) => {
+        if (file.path === vaultPath) done();
+      });
+      if (this.app.vault.getAbstractFileByPath(vaultPath)) done();
+    });
+  }
+
   async onload(): Promise<void> {
     setLanguageProvider(getLanguage);
     const adapter = this.app.vault.adapter;
@@ -115,7 +265,8 @@ export default class PictetherPlugin extends Plugin {
           sourceVersion !== 2 ||
           !isRecord(raw) ||
           !isRecord(raw.settings) ||
-          !Array.isArray(raw.settings.credentials)
+          !Array.isArray(raw.settings.credentials) ||
+          typeof raw.settings.assetsDir !== 'string'
         )
           await this.state.update(() => {});
       } catch {
@@ -129,7 +280,8 @@ export default class PictetherPlugin extends Plugin {
     }
     this.config = { ...DEFAULT_SETTINGS, ...this.state.snapshot().settings };
     if (!this.config.namespace) this.config.namespace = defaultNamespace(this.app.vault.getName());
-    this.storage = new AssetStorage(this.config.assetsRoot);
+    this.storage = new AssetStorage(this.activeStorageRoot(), undefined, 'flat');
+    this.syncFolderVisibility();
     this.credentials = new CredentialsManager(this.state, this.app.secretStorage);
     if (this.state.snapshot().settings.retiredSecrets.length)
       this.background(() => this.credentials.cleanupRetired());
@@ -139,47 +291,14 @@ export default class PictetherPlugin extends Plugin {
       removeCredential: (id) => this.mutateConnection(() => this.credentials.remove(id)),
       update: (change) => this.updateSettings(change),
       restore: () => this.restoreMissing(),
+      cleanup: () => this.cleanUnusedAttachments(),
+      storageRoot: () => this.activeStorageRoot(this.state.snapshot().settings),
       reviewReset: () => this.reviewReset(),
       reset: (review) => this.resetPlugin(review),
     });
     this.addSettingTab(settingsTab);
     this.register(() => settingsTab.hide());
     this.configureCloud();
-    const resources: AssetResources = new AssetResources(
-      async (uri) => {
-        const key = parseReference(uri).key;
-        const storage = this.storage,
-          recovery = this.recovery;
-        const local =
-          !this.changing && !this.state.snapshot().settings.resetPending && recovery
-            ? await recovery.ensureLocal(key, true)
-            : await storage.describe(key);
-        // Only a verified managed path reaches the public desktop resource API.
-        const relative = path.relative(adapter.getBasePath(), local.path).split(path.sep).join('/');
-        return {
-          url: adapter.getResourcePath(relative),
-          format: local.format,
-          open: () => openSystemAsset(storage, key),
-        };
-      },
-      (url, alt, uri) => {
-        new (class extends Modal {
-          private release = () => {};
-          onOpen(): void {
-            this.modalEl.addClass('pictether-preview-modal');
-            if (uri) this.release = mountAsset(this.contentEl, uri, alt, resources);
-            else
-              this.contentEl.createEl('img', { attr: { src: url, alt }, cls: 'pictether-preview' });
-          }
-          onClose(): void {
-            this.release();
-            this.contentEl.empty();
-          }
-        })(this.app).open();
-      },
-    );
-    registerRendering(this, resources);
-    this.register(() => resources.dispose());
     this.anchors = new ImportAnchors(this);
     this.registerEvent(
       this.app.workspace.on('editor-paste', (event, editor) => {
@@ -217,6 +336,21 @@ export default class PictetherPlugin extends Plugin {
         this.startImport(files, insertion);
       }),
     );
+    this.registerEvent(
+      this.app.workspace.on('file-menu', (menu, file) => {
+        if (!(file instanceof TFile) || file.extension !== 'md') return;
+        menu.addItem((item) =>
+          item
+            .setTitle(t('Export Note with Attachments'))
+            .setIcon('archive')
+            .onClick(() => {
+              void this.app.vault.read(file).then((markdown) => {
+                this.askExportNote(markdown, file.path, file.name);
+              });
+            }),
+        );
+      }),
+    );
     this.addCommand({
       id: 'insert-attachment',
       name: t('Insert Attachment'),
@@ -239,6 +373,11 @@ export default class PictetherPlugin extends Plugin {
       callback: () => this.background(() => this.restoreMissing()),
     });
     this.addCommand({
+      id: 'clean-unused-attachments',
+      name: t('Clean Unused Attachments'),
+      callback: () => this.background(() => this.cleanUnusedAttachments()),
+    });
+    this.addCommand({
       id: 'export-note-with-attachments',
       name: t('Export Note with Attachments'),
       checkCallback: (checking) => {
@@ -246,17 +385,27 @@ export default class PictetherPlugin extends Plugin {
         if (!view?.file) return false;
         if (!checking) {
           const markdown = view.getViewData(),
+            filePath = view.file.path,
             name = view.file.name;
-          this.askExportDirectory(markdown, name);
+          this.askExportNote(markdown, filePath, name);
         }
         return true;
       },
     });
+    this.registerEvent(
+      this.app.workspace.on('layout-change', () => {
+        if (!this.disposed) this.syncFolderVisibility();
+      }),
+    );
     this.registerInterval(window.setInterval(() => this.background(() => this.autoSync()), 30_000));
     this.app.workspace.onLayoutReady(() => {
-      if (!this.disposed) this.background(() => this.autoSync());
+      if (!this.disposed) {
+        this.syncFolderVisibility();
+        this.background(() => this.autoSync());
+      }
     });
   }
+
   private configureCloud(): void {
     const s = this.config;
     if (
@@ -278,11 +427,17 @@ export default class PictetherPlugin extends Plugin {
         return;
       }
       this.cloud = new R2Backup(s.endpoint, s.bucket, access, secret, s.region);
-      this.queue = new BackupQueue(this.jobs, this.cloud, undefined, s.assetsRoot);
+      this.queue = new BackupQueue(
+        this.jobs,
+        this.cloud,
+        undefined,
+        this.storage.root,
+        this.storage,
+      );
       this.recovery = new AssetRecovery(
         this.storage,
         this.cloud,
-        async (key) => (await this.jobs!.get(s.assetsRoot, key))?.sha256,
+        async (key) => (await this.jobs!.get(this.storage.root, key))?.sha256,
       );
     } catch (error) {
       new Notice(t('Pictether: OSS 初始化失败：{0}', cloudFailureMessage(error)), 15000);
@@ -306,7 +461,9 @@ export default class PictetherPlugin extends Plugin {
     this.queue = undefined;
     this.recovery = undefined;
     this.config = this.state.snapshot().settings;
-    this.storage = new AssetStorage(this.config.assetsRoot);
+    if (!this.config.namespace) this.config.namespace = defaultNamespace(this.app.vault.getName());
+    this.storage = new AssetStorage(this.activeStorageRoot(), undefined, 'flat');
+    this.syncFolderVisibility();
     this.autoDiscovered = false;
     this.configureCloud();
   }
@@ -348,10 +505,11 @@ export default class PictetherPlugin extends Plugin {
   }
   private async reviewReset(): Promise<LocalResetPlan> {
     try {
-      return await scanLocalReset(this.state.snapshot().settings.assetsRoot, [
-        this.vaultDirectory,
-        this.pluginDirectory,
-      ]);
+      const current = this.state.snapshot().settings;
+      return await scanLocalReset(this.activeStorageRoot(current), this.resetProtectedPaths(), {
+        vaultDirectory: this.vaultDirectory,
+        layout: 'flat',
+      });
     } catch (error) {
       if (error instanceof LocalResetError) throw error;
       throw new LocalResetError(t('无法读取本地附件清理范围，请检查目录权限后重试。'));
@@ -368,10 +526,10 @@ export default class PictetherPlugin extends Plugin {
           next.settings.resetPending = true;
           next.settings.autoBackup = false;
         });
-        const remaining = await clearLocalAttachments(current, [
-          this.vaultDirectory,
-          this.pluginDirectory,
-        ]);
+        const remaining = await clearLocalAttachments(current, this.resetProtectedPaths(), {
+          vaultDirectory: this.vaultDirectory,
+          layout: 'flat',
+        });
         current.unknown = remaining.unknown;
         await this.jobs.reset();
         await this.credentials.eraseManaged();
@@ -407,16 +565,17 @@ export default class PictetherPlugin extends Plugin {
       JSON.stringify(this.config) !== JSON.stringify(this.state.snapshot().settings)
     )
       return Promise.resolve();
-    const queue = this.queue;
+    const queue = this.queue,
+      storage = this.storage;
     this.autoTask = (async () => {
       if (!this.autoDiscovered) {
-        for await (const key of this.storage.keys(this.config.namespace)) {
+        for await (const key of storage.keys(this.config.namespace)) {
           if (this.disposed || this.changing) return;
           await BackupQueue.enqueueHash(
             this.requireRecords(),
-            this.config.assetsRoot,
+            storage.root,
             key,
-            (await this.storage.inspect(key)).sha256,
+            (await storage.inspect(key)).sha256,
           );
         }
         this.autoDiscovered = true;
@@ -442,11 +601,13 @@ export default class PictetherPlugin extends Plugin {
   }
   private async importAttachments(files: File[], insertion: Insertion): Promise<void> {
     const references: string[] = [];
+    const assetsDir = this.activeAssetsDir();
+    const storage = this.storage;
     try {
       for (const file of files) {
         if (this.disposed) break;
         try {
-          const ref = await this.storage.importSource(
+          const ref = await storage.importSource(
             this.config.namespace,
             blobSource(file),
             file.name,
@@ -454,7 +615,7 @@ export default class PictetherPlugin extends Plugin {
               try {
                 return await BackupQueue.enqueueHash(
                   this.requireRecords(),
-                  this.config.assetsRoot,
+                  storage.root,
                   candidate.key,
                   asset.sha256,
                   true,
@@ -467,8 +628,12 @@ export default class PictetherPlugin extends Plugin {
                 );
               }
             },
+            (candidate, asset) => this.publishToVault(assetsDir, candidate, asset),
           );
-          references.push(attachmentMarkdown(ref.key, t('Attachment')));
+          await this.waitForVaultFile(vaultAssetPath(assetsDir, ref.key));
+          references.push(
+            relativeAttachmentMarkdown(insertion.filePath, assetsDir, ref.key, t('Attachment')),
+          );
         } catch (error) {
           new Notice(
             t(
@@ -535,14 +700,17 @@ export default class PictetherPlugin extends Plugin {
   private async doRestoreMissing(): Promise<void> {
     this.requireCloud();
     const keys = new Set<string>();
-    const cutoff = await this.jobs!.maximum(this.config.assetsRoot);
+    const root = this.storage.root;
+    const assetsDir = this.activeAssetsDir();
+    const namespace = this.config.namespace;
+    const cutoff = await this.jobs!.maximum(root);
     let after = 0;
     for (;;) {
-      const page = await this.jobs!.page(after, cutoff, 128, this.config.assetsRoot);
+      const page = await this.jobs!.page(after, cutoff, 128, root);
       if (!page.length) break;
       for (const job of page) {
         try {
-          referenceFromKey(job.key);
+          parseKey(job.key);
           keys.add(job.key);
         } catch {
           /* Archived unsupported metadata is not restored. */
@@ -552,8 +720,13 @@ export default class PictetherPlugin extends Plugin {
     }
     for (const file of this.app.vault.getMarkdownFiles()) {
       if (this.disposed || this.changing) return;
-      for (const ref of findMarkdownAssets(await this.app.vault.cachedRead(file)))
-        keys.add(ref.reference.key);
+      for (const key of findReferencedVaultKeys(
+        await this.app.vault.cachedRead(file),
+        file.path,
+        assetsDir,
+        namespace,
+      ))
+        keys.add(key);
     }
     let restored = 0,
       failed = 0;
@@ -571,41 +744,225 @@ export default class PictetherPlugin extends Plugin {
       10_000,
     );
   }
-  private askExportDirectory(markdown: string, name: string): void {
+  private async cleanUnusedAttachments(): Promise<void> {
+    if (this.disposed || this.changing || this.state.snapshot().settings.resetPending)
+      throw new CloudConfigurationError(t('配置正在切换或重置，请稍后重试。'));
+    const assetsDir = this.activeAssetsDir();
+    const namespace = this.config.namespace;
     const storage = this.storage;
+    new Notice(t('Pictether: Scanning notes…'));
+    const referenced = new Set<string>();
+    for (const file of this.app.vault.getMarkdownFiles()) {
+      if (this.disposed || this.changing) return;
+      for (const key of findReferencedVaultKeys(
+        await this.app.vault.cachedRead(file),
+        file.path,
+        assetsDir,
+        namespace,
+      ))
+        referenced.add(key);
+    }
+    const unused: UnusedAttachment[] = await scanUnusedAttachments(
+      storage,
+      assetsDir,
+      namespace,
+      referenced,
+    );
+    if (!unused.length) {
+      new Notice(t('Pictether: No unused local attachments found.'));
+      return;
+    }
+    const totalBytes = unused.reduce((sum, item) => sum + item.size, 0);
+    const app = this.app;
+    const isCancelled = () => this.disposed || this.changing || this.storage.root !== storage.root;
+    new (class extends Modal {
+      onOpen(): void {
+        new Setting(this.contentEl).setName(t('Clean Unused Attachments')).setHeading();
+        this.contentEl.createEl('p', {
+          text: t(
+            'Found {0} unused local attachments ({1}). Confirm to move them to system trash.',
+            unused.length,
+            formatBytes(totalBytes),
+          ),
+        });
+        this.contentEl.createEl('p', {
+          text: t(
+            'Only local unreferenced files are moved to trash. Notes and cloud objects are not modified.',
+          ),
+        });
+        const list = this.contentEl.createEl('ul');
+        for (const item of unused.slice(0, 20))
+          list.createEl('li', { text: `${item.vaultPath} (${formatBytes(item.size)})` });
+        let working = false;
+        new Setting(this.contentEl)
+          .addButton((button) =>
+            button.setButtonText(t('Cancel')).onClick(() => {
+              if (!working) this.close();
+            }),
+          )
+          .addButton((button) => {
+            if (requireApiVersion('1.13.0')) button.setDestructive();
+            else button.setClass('mod-warning');
+            button.setButtonText(t('Move to trash')).onClick(() => {
+              if (working) return;
+              working = true;
+              button.setDisabled(true);
+              void (async () => {
+                let trashed = 0,
+                  failed = 0;
+                for (const item of unused) {
+                  if (isCancelled()) break;
+                  try {
+                    const abstract = app.vault.getAbstractFileByPath(item.vaultPath);
+                    if (abstract) await app.fileManager.trashFile(abstract);
+                    else await app.vault.adapter.trashSystem(item.vaultPath);
+                    trashed++;
+                  } catch {
+                    failed++;
+                  }
+                }
+                new Notice(
+                  t(
+                    'Pictether: Moved {0} unused attachments to trash ({1} failed).',
+                    trashed,
+                    failed,
+                  ),
+                  15_000,
+                );
+                this.close();
+              })();
+            });
+          });
+      }
+      onClose(): void {
+        this.contentEl.empty();
+      }
+    })(this.app).open();
+  }
+  private askExportNote(markdown: string, noteVaultPath: string, name: string): void {
+    const storage = this.storage;
+    const assetsDir = this.activeAssetsDir();
+    const namespace = this.config.namespace;
+    const baseName = name.replace(/\.md$/i, '');
     new (class extends Modal {
       onOpen(): void {
         new Setting(this.contentEl).setName(t('Export Note with Attachments')).setHeading();
+        new Setting(this.contentEl)
+          .setName(t('Export as ZIP archive'))
+          .setDesc(
+            t(
+              'Recommended: choose save location via system dialog, bundling the note and assets/ folder.',
+            ),
+          )
+          .addButton((button) =>
+            button
+              .setButtonText(t('Choose ZIP location…'))
+              .setCta()
+              .onClick(() => {
+                const picker = (window as unknown as { showSaveFilePicker?: SaveFilePicker })
+                  .showSaveFilePicker;
+                if (!picker) {
+                  new Notice(
+                    t('System save picker is unavailable. Use Export to folder below.'),
+                    10_000,
+                  );
+                  return;
+                }
+                button.setDisabled(true);
+                void (async () => {
+                  let handle: SaveFilePickerHandle;
+                  try {
+                    handle = await picker({
+                      suggestedName: `${baseName}.zip`,
+                      types: [
+                        { description: 'ZIP Archive', accept: { 'application/zip': ['.zip'] } },
+                      ],
+                    });
+                  } catch (error) {
+                    button.setDisabled(false);
+                    if ((error as { name?: string })?.name !== 'AbortError')
+                      new Notice(
+                        `Pictether: ${error instanceof Error ? error.message : t('Export failed.')}`,
+                        10_000,
+                      );
+                    return;
+                  }
+                  const writable = await handle.createWritable();
+                  try {
+                    const result = await exportVaultNoteToZip(
+                      markdown,
+                      noteVaultPath,
+                      name,
+                      assetsDir,
+                      namespace,
+                      storage,
+                      (chunk) => writable.write(chunk),
+                    );
+                    await writable.close();
+                    new Notice(
+                      t('Pictether: Exported ZIP ({0} attachments).', result.files),
+                      15_000,
+                    );
+                    this.close();
+                  } catch (error) {
+                    await writable.abort().catch(() => {});
+                    button.setDisabled(false);
+                    const message =
+                      error instanceof Error && /missing/i.test(error.message)
+                        ? t(
+                            'Some referenced attachments are missing locally. Run Restore Missing Attachments first.',
+                          )
+                        : error instanceof Error
+                          ? error.message
+                          : t('Export failed.');
+                    new Notice(`Pictether: ${message}`, 10_000);
+                  }
+                })();
+              }),
+          );
         let directory = '';
         new Setting(this.contentEl)
-          .setName(t('Export parent directory'))
+          .setName(t('Export to folder'))
           .setDesc(t('Existing absolute directory. A new unique subdirectory will be created.'))
           .addText((text) =>
             text.onChange((value) => {
               directory = value;
             }),
-          );
-        new Setting(this.contentEl).addButton((button) =>
-          button
-            .setButtonText(t('Export'))
-            .setCta()
-            .onClick(() => {
+          )
+          .addButton((button) =>
+            button.setButtonText(t('Export')).onClick(() => {
               button.setDisabled(true);
-              void exportNote(markdown, name, directory, storage).then(
+              void exportVaultNoteToDirectory(
+                markdown,
+                noteVaultPath,
+                name,
+                directory,
+                assetsDir,
+                namespace,
+                storage,
+              ).then(
                 (output) => {
                   new Notice(t('Pictether: Exported to {0}', output), 15_000);
                   this.close();
                 },
                 (error) => {
                   button.setDisabled(false);
-                  new Notice(
-                    `Pictether: ${error instanceof Error ? error.message : t('Export failed.')}`,
-                    10_000,
-                  );
+                  const message =
+                    error instanceof Error && /missing/i.test(error.message)
+                      ? t(
+                          'Some referenced attachments are missing locally. Run Restore Missing Attachments first.',
+                        )
+                      : error instanceof Error
+                        ? error.message
+                        : t('Export failed.');
+                  new Notice(`Pictether: ${message}`, 10_000);
                 },
               );
             }),
-        );
+          );
+      }
+      onClose(): void {
+        this.contentEl.empty();
       }
     })(this.app).open();
   }
@@ -618,6 +975,11 @@ export default class PictetherPlugin extends Plugin {
   }
   onunload(): void {
     this.disposed = true;
+    this.disconnectFolderObservers();
+    if (typeof document !== 'undefined' && document.body) {
+      for (const node of document.body.querySelectorAll<HTMLElement>('.pictether-hidden-folder'))
+        node.removeClass('pictether-hidden-folder');
+    }
     this.credentials?.pause();
     void Promise.allSettled([
       this.mutationTail,

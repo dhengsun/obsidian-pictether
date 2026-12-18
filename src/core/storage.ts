@@ -2,13 +2,7 @@ import * as fs from 'node:fs/promises';
 import { constants } from 'node:fs';
 import path from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
-import {
-  AssetReference,
-  newReference,
-  parseReference,
-  referenceFromKey,
-  validateNamespace,
-} from './references';
+import { AssetReference, newReference, parseKey, validateNamespace } from './references';
 import {
   AssetFormat,
   probeAsset,
@@ -86,13 +80,21 @@ async function probe(handle: fs.FileHandle, size: number, hint: string): Promise
   }
   return format;
 }
+export type StorageLayout = 'namespaced' | 'flat';
 export class AssetStorage {
   private importing = new Set<string>();
   constructor(
     readonly root: string,
     private createReference = newReference,
+    readonly layout: StorageLayout = 'namespaced',
   ) {
     if (!path.isAbsolute(root)) throw new Error('Assets Root must be an absolute path.');
+  }
+  private directoryParts(ref: AssetReference): string[] {
+    return this.layout === 'flat' ? [ref.date] : [ref.namespace, ref.date];
+  }
+  private fileParts(ref: AssetReference): string[] {
+    return [...this.directoryParts(ref), ref.filename];
   }
   async initialize(): Promise<string> {
     await fs.mkdir(this.root, { recursive: true });
@@ -115,10 +117,10 @@ export class AssetStorage {
     return current;
   }
   private async open(key: string): Promise<{ handle: fs.FileHandle; path: string; size: number }> {
-    const ref = parseReference(referenceFromKey(key));
+    const ref = parseKey(key);
     const root = await fs.realpath(this.root);
     let current = root;
-    for (const part of [ref.namespace, ref.date, ref.filename]) {
+    for (const part of this.fileParts(ref)) {
       current = path.join(current, part);
       if ((await fs.lstat(current)).isSymbolicLink())
         throw new Error('Symlink assets are not allowed.');
@@ -214,9 +216,9 @@ export class AssetStorage {
     }
   }
   private async publish(key: string, staged: StagedAsset): Promise<CheckedAsset> {
-    const ref = parseReference(referenceFromKey(key));
+    const ref = parseKey(key);
     validateAssetExtension(staged.format, ref.filename);
-    const directory = await this.safeDirectory([ref.namespace, ref.date]);
+    const directory = await this.safeDirectory(this.directoryParts(ref));
     const target = path.join(directory, ref.filename);
     await fs.link(staged.path, target);
     return { ...staged, path: target };
@@ -227,7 +229,7 @@ export class AssetStorage {
     expectedHash?: string,
     expectedSize?: number,
   ): Promise<CheckedAsset> {
-    parseReference(referenceFromKey(key));
+    parseKey(key);
     const staged = await this.stage(source, key);
     try {
       if (expectedHash && staged.sha256 !== expectedHash)
@@ -242,11 +244,43 @@ export class AssetStorage {
   async write(key: string, data: Uint8Array): Promise<void> {
     await this.writeSource(key, bufferSource(data));
   }
+  /** Verify existing ancestors without creating directories before a host-managed write. */
+  private async checkNotPresent(ref: AssetReference): Promise<boolean> {
+    let realRoot: string;
+    try {
+      realRoot = await fs.realpath(this.root);
+    } catch (error) {
+      if (isMissing(error)) return true;
+      throw error;
+    }
+    let current = realRoot;
+    for (const part of this.directoryParts(ref)) {
+      current = path.join(current, part);
+      try {
+        const stat = await fs.lstat(current);
+        if (stat.isSymbolicLink() || !stat.isDirectory())
+          throw new Error('Symlink or non-directory in managed storage.');
+        current = await fs.realpath(current);
+        if (!within(realRoot, current)) throw new Error('Path escapes Assets Root.');
+      } catch (error) {
+        if (isMissing(error)) return true;
+        throw error;
+      }
+    }
+    try {
+      await fs.lstat(path.join(current, ref.filename));
+      return false;
+    } catch (error) {
+      if (isMissing(error)) return true;
+      throw error;
+    }
+  }
   async importSource(
     namespace: string,
     source: ByteSource,
     hint: string,
     beforeWrite?: (ref: AssetReference, asset: CheckedAsset) => Promise<boolean | void>,
+    publishFile?: (ref: AssetReference, asset: CheckedAsset) => Promise<boolean>,
   ): Promise<AssetReference> {
     validateNamespace(namespace);
     if (/\.(?:md|json)$/i.test(hint))
@@ -256,19 +290,27 @@ export class AssetStorage {
     try {
       for (let attempt = 0; attempt < 64; attempt++) {
         const ref = this.createReference(namespace, staged.format.extension, importedAt);
-        parseReference(referenceFromKey(ref.key));
+        parseKey(ref.key);
         if (this.importing.has(ref.key)) continue;
         this.importing.add(ref.key);
         try {
-          const directory = await this.safeDirectory([ref.namespace, ref.date]);
-          try {
-            await fs.lstat(path.join(directory, ref.filename));
-            continue;
-          } catch (error) {
-            if (!isMissing(error)) throw error;
+          if (publishFile) {
+            if (!(await this.checkNotPresent(ref))) continue;
+          } else {
+            const directory = await this.safeDirectory(this.directoryParts(ref));
+            try {
+              await fs.lstat(path.join(directory, ref.filename));
+              continue;
+            } catch (error) {
+              if (!isMissing(error)) throw error;
+            }
           }
           if ((await beforeWrite?.(ref, staged)) === false) continue;
           try {
+            if (publishFile && (await publishFile(ref, staged))) {
+              await this.describe(ref.key);
+              return ref;
+            }
             await this.publish(ref.key, staged);
             return ref;
           } catch (error) {
@@ -303,7 +345,14 @@ export class AssetStorage {
   }
   async *keys(namespace: string): AsyncGenerator<string> {
     validateNamespace(namespace);
-    const base = path.join(await fs.realpath(this.root), namespace);
+    let realRoot: string;
+    try {
+      realRoot = await fs.realpath(this.root);
+    } catch (error) {
+      if (isMissing(error)) return;
+      throw error;
+    }
+    const base = this.layout === 'flat' ? realRoot : path.join(realRoot, namespace);
     let dates;
     try {
       dates = await fs.readdir(base, { withFileTypes: true });
@@ -311,7 +360,7 @@ export class AssetStorage {
       if (isMissing(error)) return;
       throw error;
     }
-    if ((await fs.lstat(base)).isSymbolicLink())
+    if (this.layout !== 'flat' && (await fs.lstat(base)).isSymbolicLink())
       throw new Error('Symlink namespace is not allowed.');
     for (const date of dates) {
       if (!date.isDirectory() || !/^\d{4}-\d{2}-\d{2}$/.test(date.name)) continue;
@@ -319,7 +368,7 @@ export class AssetStorage {
         if (!file.isFile()) continue;
         const key = `${namespace}/${date.name}/${file.name}`;
         try {
-          referenceFromKey(key);
+          parseKey(key);
         } catch {
           continue;
         }

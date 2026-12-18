@@ -5,7 +5,7 @@ import { existsSync, lstatSync } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { localDay, settingsState, validateBackupJob, isRecord, type BackupJob } from './state';
-import { referenceFromKey } from './references';
+import { parseKey } from './references';
 import type { Job, JobCounts, DailyStats, BackupStats } from './job-store';
 function decode(row: Record<string, unknown>): Job {
   const job = { ...row, error: row.error ?? undefined };
@@ -213,7 +213,7 @@ export class SqliteDatabase {
     return row ? decode(row) : undefined;
   }
   enqueue(root: string, key: string, sha256: string, onlyIfNew = false): boolean {
-    referenceFromKey(key);
+    parseKey(key);
     if (!path.isAbsolute(root) || !/^[a-f0-9]{64}$/.test(sha256))
       throw new Error('Invalid attachment record.');
     return this.transaction(() => {

@@ -1,4 +1,5 @@
 import { t } from './i18n';
+import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 
 export interface AssetReference {
@@ -19,6 +20,27 @@ export function validateNamespace(value: string): string {
   }
   return value;
 }
+/** Validate a safe, non-dot Vault-relative directory path such as `_assets` or `media/assets`. */
+export function validateAssetsDir(value: string): string {
+  const normalized = value
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/^\/+|\/+$/g, '');
+  if (!normalized || path.isAbsolute(value.trim()) || /^[A-Za-z]:/.test(normalized))
+    throw new Error('Attachment folder must be a relative path inside the vault.');
+  const segments = normalized.split('/');
+  for (const segment of segments) {
+    if (
+      !segment ||
+      segment.includes('.') ||
+      /[<>:"|?*\r\n]/.test(segment) ||
+      [...segment].some((character) => character.charCodeAt(0) < 32)
+    ) {
+      throw new Error('Attachment folder cannot contain dots or invalid path characters.');
+    }
+  }
+  return segments.join('/');
+}
 export function defaultNamespace(name: string): string {
   const candidate = name
     .normalize('NFC')
@@ -30,26 +52,21 @@ export function defaultNamespace(name: string): string {
 export function localDate(now = new Date()): string {
   return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
 }
-export function parseReference(uri: string): AssetReference {
-  const match = /^mdasset:\/\/([^/]+)\/(\d{4}-\d{2}-\d{2})\/([^/?#]+)$/.exec(uri);
-  if (!match) throw new Error(`Invalid Pictether reference: ${uri}`);
-  const namespace = validateNamespace(decodeURIComponent(match[1]!));
-  const date = match[2]!;
+function validDate(date: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return false;
   const calendar = new Date(`${date}T12:00:00Z`);
-  if (!Number.isFinite(calendar.getTime()) || calendar.toISOString().slice(0, 10) !== date)
-    throw new Error('Invalid import date.');
-  const filename = match[3]!;
-  if (!UUID_FILE.test(filename) && !SHORT_FILE.test(filename))
-    throw new Error('Invalid image filename.');
-  return { namespace, date, filename, key: `${namespace}/${date}/${filename}` };
+  return Number.isFinite(calendar.getTime()) && calendar.toISOString().slice(0, 10) === date;
 }
-export function referenceFromKey(key: string): string {
-  const [namespace, date, filename, extra] = key.split('/');
-  if (extra !== undefined || !namespace || !date || !filename)
-    throw new Error('Invalid asset key.');
-  const uri = `mdasset://${encodeURIComponent(namespace)}/${date}/${filename}`;
-  parseReference(uri);
-  return uri;
+/** Validate the logical key `namespace/date/filename` shared by disk, cloud and records. */
+export function parseKey(key: string): AssetReference {
+  const parts = key.split('/');
+  if (parts.length !== 3) throw new Error(`Invalid asset key: ${key}`);
+  const [namespace, date, filename] = parts as [string, string, string];
+  validateNamespace(namespace);
+  if (!validDate(date)) throw new Error('Invalid import date.');
+  if (!UUID_FILE.test(filename) && !SHORT_FILE.test(filename))
+    throw new Error('Invalid attachment filename.');
+  return { namespace, date, filename, key };
 }
 export function newReference(
   namespace: string,
@@ -59,16 +76,95 @@ export function newReference(
   const time = [now.getHours(), now.getMinutes(), now.getSeconds()]
     .map((value) => String(value).padStart(2, '0'))
     .join('');
-  return parseReference(
-    `mdasset://${encodeURIComponent(validateNamespace(namespace))}/${localDate(now)}/${time}-${randomBytes(3).toString('hex')}.${extension}`,
+  return parseKey(
+    `${validateNamespace(namespace)}/${localDate(now)}/${time}-${randomBytes(3).toString('hex')}.${extension}`,
   );
 }
 
-/** Text attachments are files, rather than image embeds; escape labels as literal Markdown. */
-export function attachmentMarkdown(key: string, label = t('Attachment')): string {
-  const uri = referenceFromKey(key);
+function decodedCandidates(source: string): string[] {
+  const candidates = [source];
+  if (/%[0-9a-f]{2}/i.test(source)) {
+    try {
+      candidates.push(decodeURIComponent(source));
+    } catch {
+      /* Not percent-encoded text; keep the literal candidate only. */
+    }
+  }
+  return candidates;
+}
+
+/** Vault-relative POSIX path `{assetsDir}/{date}/{filename}`. */
+export function vaultAssetPath(assetsDir: string, key: string): string {
+  const dir = validateAssetsDir(assetsDir);
+  const ref = parseKey(key);
+  return `${dir}/${ref.date}/${ref.filename}`;
+}
+/** Standard Markdown relative link from a note inside the Vault to `{assetsDir}/{date}/{filename}`. */
+export function relativeMarkdownAssetPath(
+  noteVaultPath: string,
+  assetsDir: string,
+  key: string,
+): string {
+  const target = vaultAssetPath(assetsDir, key);
+  const noteDir = path.posix.dirname(noteVaultPath.replace(/\\/g, '/').replace(/^\/+/, ''));
+  const fromDir = noteDir === '.' ? '' : noteDir;
+  const relative = path.posix.relative(fromDir, target);
+  if (/[<>\r\n]/.test(relative))
+    throw new Error('Attachment path contains characters unsafe in Markdown.');
+  return /[\s()]/.test(relative) ? `<${relative}>` : relative;
+}
+/** Standard Markdown image embed or legacy MD link using a Vault-relative path. */
+export function relativeAttachmentMarkdown(
+  noteVaultPath: string,
+  assetsDir: string,
+  key: string,
+  label = t('Attachment'),
+): string {
+  const target = relativeMarkdownAssetPath(noteVaultPath, assetsDir, key);
   const text = label.replace(/[\r\n]/g, ' ').replace(/[\\[\]]/g, '\\$&');
-  return `${/\.md$/.test(key) ? '' : '!'}[${text}](${uri})`;
+  return `${/\.md$/.test(key) ? '' : '!'}[${text}](${target})`;
+}
+/** Resolve a Markdown relative URL inside a note to a managed key under `{assetsDir}/{date}/{filename}`. */
+export function parseVaultRelativePath(
+  source: string,
+  noteVaultPath: string,
+  assetsDir: string,
+  namespace: string,
+): AssetReference | undefined {
+  if (!source) return undefined;
+  let dir: string, ns: string;
+  try {
+    dir = validateAssetsDir(assetsDir);
+    ns = validateNamespace(namespace);
+  } catch {
+    return undefined;
+  }
+  const noteDir = path.posix.dirname(noteVaultPath.replace(/\\/g, '/').replace(/^\/+/, ''));
+  const fromDir = noteDir === '.' ? '' : noteDir;
+  for (const candidate of decodedCandidates(source.trim())) {
+    if (
+      !candidate ||
+      /^[a-z][a-z0-9+.-]*:/i.test(candidate) ||
+      candidate.startsWith('//') ||
+      candidate.includes('?') ||
+      candidate.includes('#')
+    )
+      continue;
+    const slash = candidate.replace(/\\/g, '/');
+    const resolved = slash.startsWith('/')
+      ? path.posix.normalize(slash.replace(/^\/+/, ''))
+      : path.posix.normalize(fromDir ? `${fromDir}/${slash}` : slash);
+    if (resolved.startsWith('..') || !resolved.startsWith(`${dir}/`)) continue;
+    const rest = resolved.slice(dir.length + 1);
+    const parts = rest.split('/');
+    if (parts.length !== 2) continue;
+    try {
+      return parseKey(`${ns}/${parts[0]}/${parts[1]}`);
+    } catch {
+      continue;
+    }
+  }
+  return undefined;
 }
 
 /** Archived backup metadata may outlive format support. Validate its address
@@ -79,12 +175,5 @@ export function validateRecordKey(key: string): void {
   const [namespace, date, filename] = parts;
   const match = /^(.+)\.([a-z0-9]{1,12})$/.exec(filename!);
   if (!match) throw new Error('Invalid backup filename.');
-  parseReference(`mdasset://${encodeURIComponent(namespace!)}/${date}/${match[1]}.png`);
-}
-/** Well-formed addresses for retired formats are left untouched in notes. */
-export function supportedReference(uri: string): AssetReference | undefined {
-  const match = /^mdasset:\/\/([^/]+)\/(\d{4}-\d{2}-\d{2})\/([^/?#]+)$/.exec(uri);
-  if (!match) throw new Error('Invalid attachment reference.');
-  validateRecordKey(`${decodeURIComponent(match[1]!)}/${match[2]}/${match[3]}`);
-  return UUID_FILE.test(match[3]!) || SHORT_FILE.test(match[3]!) ? parseReference(uri) : undefined;
+  parseKey(`${namespace}/${date}/${match[1]}.png`);
 }

@@ -1,6 +1,6 @@
 import { AssetMetadata, AssetStorage, isMissing } from './storage';
 import { digest } from './images';
-import { referenceFromKey } from './references';
+import { parseKey } from './references';
 import { JobStore, Job } from './job-store';
 import {
   BackupConflict,
@@ -20,6 +20,7 @@ export class BackupQueue {
     private cloud: CloudBackup,
     private onError: () => void = () => {},
     private root?: string,
+    private storage?: AssetStorage,
   ) {}
   static async enqueue(
     state: JobStore,
@@ -99,13 +100,16 @@ export class BackupQueue {
   private async upload(job: Job): Promise<void> {
     try {
       try {
-        referenceFromKey(job.key);
+        parseKey(job.key);
       } catch {
         throw new BackupConflict(
           'Attachment type is no longer managed; original file and record were retained.',
         );
       }
-      const storage = new AssetStorage(job.root),
+      const storage =
+          this.storage && this.storage.root === job.root
+            ? this.storage
+            : new AssetStorage(job.root),
         asset = await storage.inspect(job.key);
       if (asset.sha256 !== job.sha256) throw new BackupConflict('Local content changed.');
       let remote = await remoteSource(this.cloud, job.key);

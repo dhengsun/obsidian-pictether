@@ -11,7 +11,7 @@ import { NodeHttpHandler, streamCollector } from '@smithy/node-http-handler';
 import { readableStreamHasher } from '@smithy/core/checksum';
 import { digest } from './images';
 import { identifyAsset } from './assets';
-import { referenceFromKey } from './references';
+import { parseKey } from './references';
 import { ByteSource, CheckedAsset, bufferSource } from './storage';
 import { LocalResetError } from './reset';
 
@@ -33,7 +33,9 @@ export interface CloudBackup {
 }
 export class BackupConflict extends Error {}
 export class CloudConfigurationError extends Error {}
-export class CloudAttachmentMissing extends Error {}
+export class CloudAttachmentMissing extends Error {
+  override name = 'CloudAttachmentMissing';
+}
 export class CloudConnectionError extends Error {}
 export function validateR2SecretReferences(accessKeySecret: string, secretKeySecret: string): void {
   if (accessKeySecret && accessKeySecret === secretKeySecret)
@@ -296,7 +298,7 @@ export class S3Backup implements CloudBackup {
     }
   }
   async getSource(key: string): Promise<RemoteSource | null> {
-    referenceFromKey(key);
+    parseKey(key);
     try {
       const object = await this.client.send(
         new GetObjectCommand({ Bucket: this.bucket, Key: key }),
@@ -346,7 +348,7 @@ export class S3Backup implements CloudBackup {
     return { bytes: data, sha256: object.sha256 };
   }
   async putSourceIfAbsent(key: string, asset: CheckedAsset, source: ByteSource): Promise<void> {
-    referenceFromKey(key);
+    parseKey(key);
     const body = Readable.from(source);
     try {
       await this.client.send(

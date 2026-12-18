@@ -12,6 +12,10 @@ interface ResetEntry {
   identity: string;
   attachment: boolean;
 }
+export interface LocalResetOptions {
+  vaultDirectory?: string;
+  layout?: 'namespaced' | 'flat';
+}
 export interface LocalResetPlan {
   root: string;
   fingerprint: string;
@@ -41,13 +45,24 @@ async function canonical(file: string): Promise<string> {
     return path.join(await canonical(parent), path.basename(file));
   }
 }
-async function safeRoot(root: string, protectedPaths: string[]): Promise<string> {
+async function safeRoot(
+  root: string,
+  protectedPaths: string[],
+  options?: LocalResetOptions,
+): Promise<string> {
   if (!path.isAbsolute(root))
     throw new LocalResetError(t('重置已停止：附件根目录必须是绝对路径。'));
   const resolved = await canonical(root),
     home = await canonical(os.homedir());
   if (resolved === path.parse(resolved).root || inside(resolved, home))
     throw new LocalResetError(t('重置已停止：不能清理系统根目录或用户主目录。'));
+  if (options?.layout === 'flat') {
+    if (!options.vaultDirectory)
+      throw new LocalResetError(t('重置已停止：附件目录必须位于当前笔记库内。'));
+    const vault = await canonical(options.vaultDirectory);
+    if (!inside(vault, resolved) || resolved === vault)
+      throw new LocalResetError(t('重置已停止：附件目录必须位于当前笔记库内。'));
+  }
   for (const protectedPath of protectedPaths) {
     const target = await canonical(protectedPath);
     if (inside(resolved, target) || inside(target, resolved))
@@ -83,8 +98,10 @@ const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 export async function scanLocalReset(
   root: string,
   protectedPaths: string[],
+  options?: LocalResetOptions,
 ): Promise<LocalResetPlan> {
-  const resolved = await safeRoot(root, protectedPaths),
+  const flat = options?.layout === 'flat';
+  const resolved = await safeRoot(root, protectedPaths, options),
     entries: ResetEntry[] = [],
     unknown: string[] = [],
     namespaces = new Set<string>();
@@ -115,21 +132,33 @@ export async function scanLocalReset(
           await walk(child, 'meta');
           continue;
         }
-        let valid = true;
-        try {
-          validateNamespace(item.name);
-        } catch {
-          valid = false;
-        }
-        if (valid && item.isDirectory()) {
-          const start = entries.length;
-          await add(child, 'directory');
-          await walk(child, 'namespace');
-          if (entries.length === start + 1) {
-            entries.splice(start, 1);
-            unknown.push(child);
+        if (flat) {
+          if (
+            /^\d{4}-\d{2}-\d{2}$/.test(item.name) &&
+            item.isDirectory() &&
+            managed(`vault/${child}/120000-abcdef.png`)
+          ) {
+            await add(child, 'directory');
+            await walk(child, 'date');
+            continue;
           }
-          continue;
+        } else {
+          let valid = true;
+          try {
+            validateNamespace(item.name);
+          } catch {
+            valid = false;
+          }
+          if (valid && item.isDirectory()) {
+            const start = entries.length;
+            await add(child, 'directory');
+            await walk(child, 'namespace');
+            if (entries.length === start + 1) {
+              entries.splice(start, 1);
+              unknown.push(child);
+            }
+            continue;
+          }
         }
       } else if (level === 'namespace') {
         if (/^\d{4}-\d{2}-\d{2}$/.test(item.name) && managed(`${child}/120000-abcdef.png`)) {
@@ -137,9 +166,9 @@ export async function scanLocalReset(
           await walk(child, 'date');
           continue;
         }
-      } else if (level === 'date' && managed(child)) {
+      } else if (level === 'date' && managed(flat ? `vault/${child}` : child)) {
         await add(child, 'file', true);
-        namespaces.add(child.split('/')[0]!);
+        namespaces.add(flat ? 'vault' : child.split('/')[0]!);
         continue;
       } else if (level === 'meta' && ['namespaces', 'staging'].includes(item.name)) {
         await add(child, 'directory');
@@ -185,8 +214,9 @@ export async function scanLocalReset(
 export async function clearLocalAttachments(
   plan: LocalResetPlan,
   protectedPaths: string[],
+  options?: LocalResetOptions,
 ): Promise<LocalResetPlan> {
-  const current = await scanLocalReset(plan.root, protectedPaths);
+  const current = await scanLocalReset(plan.root, protectedPaths, options);
   if (current.fingerprint !== plan.fingerprint)
     throw new LocalResetError(t('本地附件范围已变化，请重新打开重置确认框。'));
   const directories = plan.entries
@@ -231,7 +261,7 @@ export async function clearLocalAttachments(
         throw error;
     }
   }
-  const remaining = await scanLocalReset(plan.root, protectedPaths);
+  const remaining = await scanLocalReset(plan.root, protectedPaths, options);
   if (
     remaining.entries.some((entry) => entry.kind === 'file') ||
     remaining.rootIdentity.split(':').slice(0, 2).join(':') !==

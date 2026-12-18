@@ -37,6 +37,8 @@ export const english: Readonly<Record<string, string>> = {
   'OSS 连接检查失败：': 'Connection check failed: ',
   '重置已停止：附件根目录必须是绝对路径。':
     'Reset stopped: the attachment root must be an absolute path.',
+  '重置已停止：附件目录必须位于当前笔记库内。':
+    'Reset stopped: the attachment folder must be inside the current vault.',
   '重置已停止：不能清理系统根目录或用户主目录。':
     'Reset stopped: the filesystem root and home directory cannot be cleared.',
   '重置已停止：附件目录不能包含笔记库，也不能位于笔记库或插件目录内。':
@@ -128,8 +130,8 @@ export const english: Readonly<Record<string, string>> = {
     'Could not save credentials. The previous configuration was preserved. Check SecretStorage and plugin storage before retrying.',
   确认: 'Confirm',
   '重置 Pictether': 'Reset Pictether',
-  '删除当前附件根目录下所有命名空间的受管理附件，并清空配置、记录、统计与插件密钥。笔记和云端保留。':
-    'Delete managed attachments in every namespace under the current attachment root, and clear settings, records, statistics, and plugin credentials. Notes and cloud objects are preserved.',
+  '删除当前附件目录内全部受管理附件，并清空配置、记录、统计与插件密钥。保留笔记和云端附件。':
+    'Delete managed attachments under the current attachment folder, and clear settings, records, statistics, and plugin credentials. Preserve notes and cloud attachments.',
   '正在检查本地附件…': 'Inspecting local attachments…',
   '我确认共用此目录的其他库也受影响，未备份的本地附件将永久丢失。':
     'I understand that other vaults sharing this directory are affected and unbacked local attachments will be permanently lost.',
@@ -141,13 +143,16 @@ export const english: Readonly<Record<string, string>> = {
   '另有 {0} 个未识别项目会保留。': '{0} unrecognized items will be preserved.',
   '无法确认删除范围，重置未开始。': 'Cannot determine the deletion scope. Reset has not started.',
   通用设置: 'General',
-  附件根目录: 'Attachment root',
-  编辑附件根目录: 'Edit attachment root',
-  保存附件根目录: 'Save attachment root',
-  '附件统一保存在此目录。': 'Store attachments in this directory.',
+  附件目录: 'Attachment folder',
+  编辑附件目录: 'Edit attachment folder',
+  保存附件目录: 'Save attachment folder',
+  '仓库内保存附件的相对路径。': 'Vault-relative folder for attachments.',
+  '附件目录必须是仓库内的有效相对路径，且不能包含点号。':
+    'The attachment folder must be a valid vault-relative path without dots.',
+  在文件列表中隐藏附件目录: 'Hide attachment folder in file explorer',
+  '仅隐藏左侧文件树显示，不影响原生渲染与移动笔记时自动更新链接。':
+    'Hides the folder from the sidebar only; native rendering and link updates on note move remain intact.',
   仓库名: 'Vault name',
-  保存通用设置: 'Save general settings',
-  '附件根目录必须为绝对路径。': 'The attachment root must be an absolute path.',
   'OSS 配置': 'Object storage',
   'S3 兼容对象存储': 'S3-compatible object storage',
   服务地址: 'Endpoint',
@@ -182,10 +187,14 @@ export const english: Readonly<Record<string, string>> = {
   '从 OSS 补齐笔记引用的缺失文件。':
     'Restore missing files referenced by notes from object storage.',
   恢复: 'Restore',
+  清理未引用的附件: 'Clean unused attachments',
+  '扫描本地附件目录中未引用的文件，确认后移入回收站。':
+    'Scan local attachments with no note references and move confirmed files to trash.',
+  清理: 'Clean',
   重置未完成: 'Reset incomplete',
   重置插件: 'Reset plugin',
-  '删除当前根目录内全部受管理附件，清空配置、记录、统计和插件密钥。保留笔记与云端。':
-    'Delete all managed attachments under the current root and clear settings, records, statistics, and plugin credentials. Preserve notes and cloud objects.',
+  '删除当前附件目录内全部受管理附件，清空配置、记录、统计和插件密钥。保留笔记和云端附件。':
+    'Delete all managed attachments under the current folder and clear settings, records, statistics, and plugin credentials. Preserve notes and cloud attachments.',
   继续重置: 'Resume reset',
   重置: 'Reset',
   今日概览: 'Today',
@@ -205,29 +214,27 @@ export const chinese: Readonly<Record<string, string>> = {
   'Restore Missing Attachments': '恢复缺失附件',
   'Export Note with Attachments': '导出笔记与附件',
   Attachment: '附件',
-  'Open attachment': '打开附件',
-  'Open with default application': '使用默认应用打开',
-  'Click to preview': '点击预览',
-  'Invalid Pictether reference: {0}': '无效的 Pictether 引用：{0}',
-  'Loading attachment…': '正在加载附件…',
-  'Loading image…': '正在加载图片…',
-  'Previous page': '上一页',
-  'Next page': '下一页',
-  'Loading PDF…': '正在加载 PDF…',
-  'PDF unavailable': 'PDF 无法显示',
-  'Cannot render this PDF. Use the attachment link to open it.':
-    '无法渲染此 PDF，请通过附件链接打开。',
-  'Could not load PDF. Use the attachment link to open it.': '无法加载 PDF，请通过附件链接打开。',
-  'Could not open attachment. Check Assets Root, the file and its default application.':
-    '无法打开附件，请检查附件根目录、文件及其默认应用。',
-  'Video cannot play with the installed codecs. Use Open attachment.':
-    '当前编码无法播放此视频，请点击“打开附件”。',
-  'Cannot decode image: {0}': '无法解码图片：{0}',
-  '{0} (.{1}) — Open attachment': '{0}（.{1}）— 打开附件',
-  'Attachment unavailable: {0}. Check Assets Root or run Restore Missing Attachments.':
-    '附件无法显示：{0}。请检查附件根目录或执行“恢复缺失附件”。',
-  'Image unavailable: {0}. Check Assets Root or run Restore Missing Attachments.':
-    '图片无法显示：{0}。请检查附件根目录或执行“恢复缺失附件”。',
+  'Pictether: Scanning notes…': 'Pictether：正在扫描笔记…',
+  Cancel: '取消',
+  'Clean Unused Attachments': '清理未引用的附件',
+  'Pictether: No unused local attachments found.': 'Pictether：没有未引用的本地附件。',
+  'Found {0} unused local attachments ({1}). Confirm to move them to system trash.':
+    '共发现 {0} 个未引用的本地附件（约 {1}）。确认后将移入系统回收站。',
+  'Only local unreferenced files are moved to trash. Notes and cloud objects are not modified.':
+    '仅将本地零引用文件移入回收站，不修改任何笔记和云端对象。',
+  'Move to trash': '移入回收站',
+  'Pictether: Moved {0} unused attachments to trash ({1} failed).':
+    'Pictether：已将 {0} 个未引用附件移入回收站（{1} 个失败）。',
+  'Export as ZIP archive': '导出为 ZIP 压缩包',
+  'Recommended: choose save location via system dialog, bundling the note and assets/ folder.':
+    '推荐：通过系统保存对话框选择位置，将笔记与 assets/ 目录打包为单个压缩包。',
+  'Choose ZIP location…': '选择 ZIP 保存位置…',
+  'Export to folder': '导出到文件夹',
+  'Pictether: Exported ZIP ({0} attachments).': 'Pictether：已导出 ZIP 压缩包（含 {0} 个附件）。',
+  'Some referenced attachments are missing locally. Run Restore Missing Attachments first.':
+    '部分引用的附件在本地缺失，请先执行“恢复缺失附件”。',
+  'System save picker is unavailable. Use Export to folder below.':
+    '当前环境不支持系统保存框，请使用下方的“导出到文件夹”。',
   'Export parent directory': '导出父目录',
   'Existing absolute directory. A new unique subdirectory will be created.':
     '选择已存在的绝对路径，将在其中创建新的独立子目录。',
@@ -247,7 +254,6 @@ export const chinese: Readonly<Record<string, string>> = {
     'Pictether：{0} Node {1}；Electron {2}。本地附件与原始记录已保留。',
   'Pictether requires a desktop filesystem vault.': 'Pictether 需要桌面端本地文件系统笔记库。',
   'SQLite backup records unavailable.': 'SQLite 备份记录不可用。',
-  'System opening is unavailable. Reload Pictether.': '系统打开功能不可用，请重新加载 Pictether。',
 };
 /** A callback replacement keeps user text such as "$&" literal. */
 export function t(key: string, ...values: (string | number)[]): string {

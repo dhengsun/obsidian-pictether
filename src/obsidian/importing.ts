@@ -30,6 +30,7 @@ const anchors = StateField.define<Map<string, Anchor>>({
   },
 });
 export interface Insertion {
+  readonly filePath: string;
   insert(markdown: string): void;
   cancel(): void;
 }
@@ -77,6 +78,7 @@ export class ImportAnchors {
     });
     let used = false;
     return {
+      filePath: file?.path ?? '',
       insert(markdown) {
         if (used) throw new Error('Insertion already consumed.');
         used = true;

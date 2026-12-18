@@ -6,26 +6,27 @@
 
 **Keep your vault clean. Keep your attachments organized.**
 
-Pictether is a simple, local-first external attachment manager for Obsidian Desktop. Paste, drag, and manage images, videos, and PDFs naturally, while keeping them neatly organized outside your vault.
+Pictether is a simple, local-first attachment manager for Obsidian Desktop. Paste, drag, and organize images, videos, and PDFs cleanly by date inside a vault folder using standard Markdown relative links, with optional private S3-compatible backup.
 
 ## Why Pictether?
 
-- **Simple by design.** Set an attachment directory and start using it. No complicated setup or workflows.
-- **Organized by time.** Attachments follow a predictable `namespace/YYYY-MM-DD/HHmmss-xxxxxx.ext` (six random hexadecimal digits) structure, making files easier to browse, locate, and manage.
-- **A cleaner vault.** Keep bulky media files outside your notes without sacrificing the familiar Obsidian editing experience.
-- **Backup when you need it.** Optionally back up attachments to S3-compatible storage and recover missing local files.
-- **Easy to take elsewhere.** Export notes as standard Markdown with relative attachment links.
+- **Native everywhere.** Notes use standard Markdown relative paths (`_assets/YYYY-MM-DD/HHmmss-xxxxxx.ext`). Obsidian renders them natively without DOM hacks, and Typora, VS Code, or GitHub open them directly.
+- **Clean sidebar.** Hide the attachment folder in Obsidian's file explorer with one toggle, while keeping native indexing and automatic link updates when moving notes.
+- **Organized by time.** Immutable `YYYY-MM-DD/HHmmss-xxxxxx.ext` paths never break when you rename or move notes.
+- **Private cloud backup & explicit recovery.** Optionally back up to a private S3-compatible bucket (never public URLs) and run **Restore Missing Attachments** whenever you need to backfill local files.
+- **Clean up & share easily.** Scan and trash zero-reference local attachments, or export any note with its attachments as a `.zip` archive.
 
 *Your notes stay in Obsidian. Your attachments stay organized.*
 
 ## Usage
 
-1. **Choose an attachment directory.** Set the attachment root in the plugin settings. The default is `Pictures/markdown-assets` under your home directory. The vault name is read from Obsidian automatically.
-2. **Insert attachments.** Paste or drag images, videos, and PDFs into a note, or run **Insert Attachment**. View them in Reading View or Live Preview.
-3. **Connect object storage.** Enter your S3 endpoint and bucket. Click the plus icon beside **Access credentials**, enter your Access Key ID and Secret Access Key, test the connection, and save. For Cloudflare R2, use `auto` as the signing region. A Token value is not required.
-4. **Enable automatic backup.** Existing and new attachments are backed up automatically. Use an entry's three-dot menu to edit or delete credentials. Gray means not tested, red means the connection test failed, and green means it passed. A small footer shows backup attempts, successes, conflicts, and failures.
-5. **Restore missing attachments.** Missing local files can be recovered from cloud storage. You can also use **Restore missing attachments** in settings or run **Restore Missing Attachments**. Conflicting content is never overwritten automatically.
-6. **Export a note.** Run **Export Note with Attachments** to create ordinary Markdown with relative attachment links for other tools.
+1. **Choose an attachment folder.** Set the vault-relative attachment folder in settings (default `_assets`). Toggle **Hide attachment folder in file explorer** to keep the sidebar clean.
+2. **Insert attachments.** Paste or drag images, videos, and PDFs into a note, or run **Insert Attachment**. Obsidian renders them natively.
+3. **Connect private object storage (optional).** Enter your S3 endpoint and bucket, add credentials under **Access credentials**, test the connection, and save. For Cloudflare R2, use `auto` as the signing region. Cloud keys stay `{namespace}/YYYY-MM-DD/filename`.
+4. **Enable automatic backup.** Existing and new local attachments are backed up asynchronously to your private bucket.
+5. **Restore missing attachments.** Run **Restore Missing Attachments** (command or settings button) to explicitly download and verify missing local files from object storage.
+6. **Clean unused attachments.** Run **Clean Unused Attachments** to scan for local attachments with no note references and move confirmed files to trash.
+7. **Export a note.** Run **Export Note with Attachments** (command or file right-click menu) to save a `.zip` archive (or folder) containing the note and its `assets/` directory.
 
 ## Compatibility
 
@@ -42,15 +43,15 @@ New JSON and Markdown imports remain with Obsidian. Audio, HEIC, and TIFF are no
 
 ## Important Notes
 
-Attachments use `mdasset://` references and require Pictether for display in the original notes. Use the export feature when sharing with other Markdown tools.
+Attachments live inside your vault under the configured attachment folder (add `_assets/` to `.gitignore` if you want Git to track notes only). Cloud storage stays strictly private and is only read when you explicitly run **Restore Missing Attachments**.
 
 Cloud storage is optional for local use. A successful connection test does not verify upload permissions.
 
 ### Reset Warning
 
-**Reset deletes managed local attachments in every namespace under the current attachment root, including attachments used by other vaults sharing that directory. Unbacked files cannot be recovered.**
+**Reset deletes all managed local attachments in the current attachment folder. Unbacked files cannot be recovered.**
 
-Review the directory and file counts before confirming. Notes and cloud objects are preserved. Reconfigure object storage afterward to restore backed-up attachments.
+Review the directory and file counts before confirming. Notes and cloud attachments are preserved. Reconfigure object storage afterward to restore backed-up attachments.
 
 ---
 
